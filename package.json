@@ -1,0 +1,56 @@
+{
+	"name": "sveltekit-cf-access",
+	"version": "0.1.0",
+	"description": "Cloudflare Access JWT verification and auth hook for SvelteKit and Cloudflare Workers",
+	"license": "MIT",
+	"type": "module",
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"default": "./dist/index.js"
+		},
+		"./sveltekit": {
+			"types": "./dist/sveltekit.d.ts",
+			"default": "./dist/sveltekit.js"
+		},
+		"./testing": {
+			"types": "./dist/testing.d.ts",
+			"default": "./dist/testing.js"
+		}
+	},
+	"files": [
+		"dist"
+	],
+	"scripts": {
+		"build": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json",
+		"prepare": "npm run build",
+		"check": "tsc --noEmit",
+		"test": "tsc --noEmit && vitest run",
+		"prepublishOnly": "npm test && npm run build"
+	},
+	"dependencies": {
+		"jose": "^6.3.1"
+	},
+	"devDependencies": {
+		"@sveltejs/kit": "^3.5.3",
+		"typescript": "^6.0.3",
+		"vitest": "^5.1.2"
+	},
+	"engines": {
+		"node": ">=20"
+	},
+	"keywords": [
+		"cloudflare",
+		"cloudflare-access",
+		"zero-trust",
+		"sveltekit",
+		"workers",
+		"jwt",
+		"auth"
+	],
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/tdack/sveltekit-cf-access.git"
+	},
+	"sideEffects": false
+}
