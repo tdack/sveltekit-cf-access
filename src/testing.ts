@@ -56,8 +56,8 @@ export interface TokenClaims {
 	commonName?: string;
 	iss?: string;
 	aud?: string | string[];
-	/** jose duration ('5m') or epoch seconds. Default '5m'. */
-	expiresAt?: string | number;
+	/** jose duration ('5m') or epoch seconds. Default '5m'. null omits exp. */
+	expiresAt?: string | number | null;
 	notBefore?: string | number;
 	kid?: string;
 }
@@ -72,8 +72,8 @@ export async function signToken(keys: TestKeys, claims: TokenClaims = { email: '
 		.setProtectedHeader({ alg: 'RS256', kid: claims.kid ?? keys.kid })
 		.setIssuer(claims.iss ?? TEST_TEAM_DOMAIN)
 		.setAudience(claims.aud ?? TEST_AUD)
-		.setIssuedAt()
-		.setExpirationTime(claims.expiresAt ?? '5m');
+		.setIssuedAt();
+	if (claims.expiresAt !== null) jwt.setExpirationTime(claims.expiresAt ?? '5m');
 	if (claims.sub !== undefined || claims.email !== undefined) jwt.setSubject(claims.sub ?? 'user-sub');
 	if (claims.notBefore !== undefined) jwt.setNotBefore(claims.notBefore);
 	return jwt.sign(keys.privateKey);

@@ -1,6 +1,6 @@
 {
 	"name": "sveltekit-cf-access",
-	"version": "0.1.0",
+	"version": "0.1.1",
 	"description": "Cloudflare Access JWT verification and auth hook for SvelteKit and Cloudflare Workers",
 	"license": "MIT",
 	"type": "module",

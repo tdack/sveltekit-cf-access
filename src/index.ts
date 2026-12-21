@@ -169,7 +169,8 @@ export async function verifyAccessJwt(
 				issuer: config.teamDomain,
 				audience: config.aud,
 				clockTolerance: CLOCK_TOLERANCE_S,
-				currentDate: new Date(now())
+				currentDate: new Date(now()),
+				requiredClaims: ['exp']
 			})
 		).payload;
 

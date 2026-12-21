@@ -90,6 +90,10 @@ describe('verifyAccessJwt', () => {
 		await rejects(token, { ...certs, now: () => (exp + 31) * 1000 }, /exp/);
 	});
 
+	it('rejects a token with no exp', async () => {
+		await rejects(await signToken(keys, { email: 'a@b.c', expiresAt: null }), await certsFetch(keys), /exp/);
+	});
+
 	it('rejects a token that is not yet valid', async () => {
 		const nbf = Math.floor(Date.now() / 1000) + 120;
 		await rejects(await signToken(keys, { email: 'a@b.c', notBefore: nbf, expiresAt: nbf + 300 }), await certsFetch(keys), /nbf/);
