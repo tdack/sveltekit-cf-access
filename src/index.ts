@@ -5,7 +5,7 @@
  * "should" be in front: a workers.dev or preview URL, a hostname added without
  * a policy, or a deleted Access app would otherwise reach the app unchecked.
  */
-import { createLocalJWKSet, jwtVerify, type JWK } from 'jose';
+import { createLocalJWKSet, decodeProtectedHeader, jwtVerify, type JWK } from 'jose';
 
 /** Header Access adds to every request it lets through. */
 export const ACCESS_JWT_HEADER = 'cf-access-jwt-assertion';
@@ -105,6 +105,7 @@ interface KeySet {
 	fetchedAt: number;
 }
 // shortcut: per-isolate cache (one certs fetch per isolate per hour), move to KV if fetch volume ever matters.
+// All three maps are keyed by key-set URL.
 const keySets = new Map<string, KeySet>();
 const inflight = new Map<string, Promise<KeySet>>();
 const lastForcedAt = new Map<string, number>();
@@ -116,41 +117,41 @@ export function clearJwksCache(): void {
 	lastForcedAt.clear();
 }
 
-function fetchKeys(teamDomain: string, fetchImpl: typeof fetch, now: number): Promise<KeySet> {
+function fetchKeys(keysUrl: string, fetchImpl: typeof fetch, now: number): Promise<KeySet> {
 	// Concurrent misses share one outbound request.
-	let pending = inflight.get(teamDomain);
+	let pending = inflight.get(keysUrl);
 	if (pending) return pending;
 	pending = (async () => {
 		let res: Response;
 		try {
-			res = await fetchImpl(`${teamDomain}/cdn-cgi/access/certs`, {
+			res = await fetchImpl(keysUrl, {
 				signal: AbortSignal.timeout(JWKS_FETCH_TIMEOUT_MS)
 			});
 		} catch (err) {
-			throw new AccessError(`Access certs fetch failed: ${describe(err)}`);
+			throw new AccessError(`Access signing keys fetch failed: ${describe(err)}`);
 		}
-		if (!res.ok) throw new AccessError(`Access certs fetch failed: HTTP ${res.status}`);
+		if (!res.ok) throw new AccessError(`Access signing keys fetch failed: HTTP ${res.status}`);
 		const body = (await res.json().catch(() => null)) as { keys?: unknown } | null;
-		const keys = Array.isArray(body?.keys) ? (body.keys as JWK[]).filter((k) => k?.kty === 'RSA') : [];
-		if (keys.length === 0) throw new AccessError('Access certs response held no RSA keys');
+		const keys = Array.isArray(body?.keys) ? (body.keys as JWK[]).filter((k) => k?.kty === 'RSA' || k?.kty === 'AKP') : [];
+		if (keys.length === 0) throw new AccessError('Access signing keys response held no usable keys');
 		const set = { keys, fetchedAt: now };
-		keySets.set(teamDomain, set);
+		keySets.set(keysUrl, set);
 		return set;
-	})().finally(() => inflight.delete(teamDomain));
-	inflight.set(teamDomain, pending);
+	})().finally(() => inflight.delete(keysUrl));
+	inflight.set(keysUrl, pending);
 	return pending;
 }
 
-async function currentKeys(teamDomain: string, fetchImpl: typeof fetch, now: number): Promise<KeySet> {
-	const set = keySets.get(teamDomain);
-	return set && now - set.fetchedAt < JWKS_TTL_MS ? set : fetchKeys(teamDomain, fetchImpl, now);
+async function currentKeys(keysUrl: string, fetchImpl: typeof fetch, now: number): Promise<KeySet> {
+	const set = keySets.get(keysUrl);
+	return set && now - set.fetchedAt < JWKS_TTL_MS ? set : fetchKeys(keysUrl, fetchImpl, now);
 }
 
 // --- verification -----------------------------------------------------------
 
 /**
- * Verify an Access JWT: RS256 signature (key chosen by `kid`), `iss` = team
- * domain, `aud` contains the app's AUD tag, `exp`/`nbf` with 30 s leeway.
+ * Verify an Access JWT: RS256 or ML-DSA-44 signature (key chosen by `kid`),
+ * `iss` = team domain, `aud` contains the app's AUD tag, `exp`/`nbf` with 30 s leeway.
  * An unknown `kid` (Access rotated its key) forces one throttled refetch.
  *
  * @throws AccessError for every failure; nothing else escapes.
@@ -162,10 +163,10 @@ export async function verifyAccessJwt(
 ): Promise<AccessPrincipal> {
 	const fetchImpl = options.fetch ?? ((input, init) => fetch(input, init));
 	const now = options.now ?? Date.now;
-	const verifyWith = async (set: KeySet) =>
+	const verifyWith = async (set: KeySet, alg: string) =>
 		(
 			await jwtVerify(token, createLocalJWKSet({ keys: set.keys }), {
-				algorithms: ['RS256'],
+				algorithms: [alg],
 				issuer: config.teamDomain,
 				audience: config.aud,
 				clockTolerance: CLOCK_TOLERANCE_S,
@@ -176,14 +177,18 @@ export async function verifyAccessJwt(
 
 	let payload: Record<string, unknown>;
 	try {
+		// The header is untrusted: it only picks between two fixed algorithm + endpoint pairs.
+		// `/certs` never lists ML-DSA keys; RS256 stays on it so the beta endpoint can't affect RS256 apps.
+		const [alg, path] = decodeProtectedHeader(token).alg === 'ML-DSA-44' ? ['ML-DSA-44', 'keys'] : ['RS256', 'certs'];
+		const keysUrl = `${config.teamDomain}/cdn-cgi/access/${path}`;
 		try {
-			payload = await verifyWith(await currentKeys(config.teamDomain, fetchImpl, now()));
+			payload = await verifyWith(await currentKeys(keysUrl, fetchImpl, now()), alg);
 		} catch (err) {
 			if ((err as { code?: string })?.code !== 'ERR_JWKS_NO_MATCHING_KEY') throw err;
-			const last = lastForcedAt.get(config.teamDomain) ?? -Infinity;
+			const last = lastForcedAt.get(keysUrl) ?? -Infinity;
 			if (now() - last < JWKS_REFETCH_COOLDOWN_MS) throw err;
-			lastForcedAt.set(config.teamDomain, now());
-			payload = await verifyWith(await fetchKeys(config.teamDomain, fetchImpl, now()));
+			lastForcedAt.set(keysUrl, now());
+			payload = await verifyWith(await fetchKeys(keysUrl, fetchImpl, now()), alg);
 		}
 	} catch (err) {
 		if (err instanceof AccessError) throw err;

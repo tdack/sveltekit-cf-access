@@ -138,9 +138,62 @@ describe('verifyAccessJwt', () => {
 		const token = await signToken(keys);
 		await rejects(token, { fetch: (async () => new Response('nope', { status: 502 })) as typeof fetch }, /HTTP 502/);
 		await rejects(token, { fetch: (async () => { throw new TypeError('network'); }) as typeof fetch }, /network/);
-		await rejects(token, { fetch: (async () => Response.json({ keys: [] })) as typeof fetch }, /no RSA keys/);
-		await rejects(token, { fetch: (async () => new Response('<html>')) as typeof fetch }, /no RSA keys/);
+		await rejects(token, { fetch: (async () => Response.json({ keys: [] })) as typeof fetch }, /no usable keys/);
+		await rejects(token, { fetch: (async () => new Response('<html>')) as typeof fetch }, /no usable keys/);
 	});
+});
+
+// Node gained ML-DSA in WebCrypto in 24.7.
+const hasMlDsa = await generateSigningKeys('probe', 'ML-DSA-44').then(
+	() => true,
+	() => false
+);
+
+describe.skipIf(!hasMlDsa)('ML-DSA-44', () => {
+	let pq: TestKeys;
+	beforeEach(async () => {
+		pq ??= await generateSigningKeys('pq-kid', 'ML-DSA-44');
+	});
+
+	it('accepts user and service tokens, with keys from /keys', async () => {
+		const certs = await certsFetch(keys, pq);
+		expect(await verifyAccessJwt(await signToken(pq, { email: 'A@b.c', sub: 's' }), config, certs)).toMatchObject({ kind: 'user', email: 'a@b.c' });
+		expect((await verifyAccessJwt(await signToken(pq, { commonName: 'x.access' }), config, certs)).kind).toBe('service');
+		expect(certs.calls).toEqual([`${TEST_TEAM_DOMAIN}/cdn-cgi/access/keys`]);
+	});
+
+	it('still checks claims and signature', async () => {
+		const certs = await certsFetch(keys, pq);
+		await rejects(await signToken(pq, { email: 'a@b.c', aud: 'other-app' }), certs, /aud/);
+		await rejects(await signToken(pq, { email: 'a@b.c', iss: 'https://evil.cloudflareaccess.com' }), certs, /iss/);
+		await rejects(await signToken(pq, { email: 'a@b.c', expiresAt: null }), certs, /exp/);
+		await rejects(await signToken(await generateSigningKeys(pq.kid, 'ML-DSA-44')), certs, /signature/);
+	});
+
+	it('refuses a key of the other algorithm with the same kid', async () => {
+		const sameKid = await generateSigningKeys(keys.kid, 'ML-DSA-44');
+		await rejects(await signToken(sameKid), await certsFetch(keys), /no applicable key/);
+		clearJwksCache();
+		await rejects(await signToken(keys), { fetch: (await certsFetch(sameKid)).fetch }, /no usable keys/);
+	});
+
+	it('adopts a rotated key and throttles unknown kids', async () => {
+		const certs = await certsFetch(keys, pq);
+		await verifyAccessJwt(await signToken(pq), config, certs);
+		const rotated = await generateSigningKeys('pq-rotated', 'ML-DSA-44');
+		await certs.setKeys(keys, rotated);
+		expect((await verifyAccessJwt(await signToken(rotated), config, certs)).kind).toBe('user');
+		await rejects(await signToken(pq, { kid: 'junk' }), certs, /no applicable key/);
+		expect(certs.calls.length).toBe(2);
+	});
+});
+
+it('rejects an ML-DSA-44 token without affecting RS256 when /keys is down', async () => {
+	const certs = await certsFetch(keys);
+	const fetchImpl = (async (input: string) => (input.endsWith('/keys') ? new Response('', { status: 404 }) : certs.fetch(input))) as typeof fetch;
+	const header = base64url.encode(JSON.stringify({ alg: 'ML-DSA-44', kid: 'x' }));
+	await rejects(`${header}.e30.AA`, { fetch: fetchImpl }, /HTTP 404/);
+	expect((await verifyAccessJwt(await signToken(keys), config, { fetch: fetchImpl })).kind).toBe('user');
 });
 
 describe('signing key cache', () => {

@@ -2,7 +2,7 @@
 
 Cloudflare Access authentication for Cloudflare Workers apps, especially SvelteKit ones. It gives you one well-tested way to:
 
-- **verify the Access JWT** on every request (RS256 signature, `iss`, `aud`, `exp`/`nbf`), with signing-key caching and handling for key rotation
+- **verify the Access JWT** on every request (RS256 or ML-DSA-44 signature, `iss`, `aud`, `exp`/`nbf`), with signing-key caching and handling for key rotation
 - **authorise requests** in a SvelteKit `handle` hook or a plain Worker `fetch` handler
 - **block CSRF** on state-changing requests
 - **bypass auth in local dev**, safely
@@ -20,7 +20,7 @@ Access protects a hostname at the edge, but the Worker can't assume every reques
 npm i sveltekit-cf-access   # or pnpm add / yarn add
 ```
 
-Needs a runtime with WebCrypto (Workers, Node 20+).
+Needs a runtime with WebCrypto (Workers, Node 20+). ML-DSA-44 tokens need [more](#post-quantum-signing-ml-dsa-44).
 
 ## Choose your application shape
 
@@ -235,7 +235,7 @@ const token = await signToken(keys, { email: 'a@example.com' }); // or { commonN
 const request = new Request('https://app.example/', { headers: { 'cf-access-jwt-assertion': token } });
 ```
 
-Call `clearJwksCache()` in `beforeEach`, because the key cache is module state.
+Call `clearJwksCache()` in `beforeEach`, because the key cache is module state. For ML-DSA-44 tokens, use `generateSigningKeys('some-kid', 'ML-DSA-44')` (Node 24.7+).
 
 ## Expected Cloudflare configuration
 
@@ -267,9 +267,23 @@ Neither var is secret: the team domain and AUD tag appear in every token. If you
 
 If either var is missing, every required path answers **503**. Nothing is served unauthenticated.
 
+### Post-quantum signing (ML-DSA-44)
+
+Access signs with RS256 unless you [switch an application to ML-DSA-44](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/#post-quantum-jwt-signing) (beta). This package accepts both, with no option to set, but the Worker must be ready **before** you switch, or every required path answers 401:
+
+1. Deploy the Worker with this package at 0.2.0 or later and the compatibility flag that gives Workers ML-DSA:
+
+   ```jsonc
+   // wrangler.jsonc
+   "compatibility_flags": ["webcrypto_modern_algorithms"]
+   ```
+2. Provision the account's ML-DSA-44 keys, then set the application's `assertion_alg` to `ML-DSA-44`. Cloudflare's page above has the API calls. Provisioned keys can't be removed, but `assertion_alg` can go back to `RS256`.
+
+RS256 applications need neither step. Keep RS256 for an application that uses Tunnel's "Protect with Access", because `cloudflared` can't validate ML-DSA-44.
+
 ### API tokens
 
-**At runtime, no token is needed.** The signing keys come from the public `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs` endpoint, and the Worker makes no Cloudflare API calls.
+**At runtime, no token is needed.** The signing keys come from the public `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs` endpoint (`/cdn-cgi/access/keys` for ML-DSA-44), and the Worker makes no Cloudflare API calls.
 
 Tokens are only needed by the tooling that sets things up. Scope them to the one account:
 
@@ -281,13 +295,14 @@ Tokens are only needed by the tooling that sets things up. Scope them to the one
 
 ## How verification works
 
-- `alg` is pinned to `RS256`, so `none`, HS256 key confusion and anything else are refused before a key is used.
+- `alg` must be `RS256` or `ML-DSA-44`, so `none`, HS256 key confusion and anything else are refused before a key is used. Each algorithm only accepts its own type of key.
+- RS256 keys come from `/cdn-cgi/access/certs` and ML-DSA-44 keys from `/cdn-cgi/access/keys`, cached separately, so a problem with one endpoint doesn't affect the other algorithm.
 - `iss` must equal the normalised team domain. `normaliseTeamDomain` accepts `team.cloudflareaccess.com`, a trailing slash or a path, and always yields `https://team.cloudflareaccess.com`.
 - `aud` must contain `ACCESS_AUD`, so a token for another Access app on the same team is refused.
 - `exp` and `nbf` are checked with 30 s of clock leeway.
 - A token must carry `email` + `sub` (a person) or `common_name` (a service token). A token with neither is refused.
 - Signing keys are cached per isolate for an hour, and concurrent fetches share one request (3 s timeout). An unknown `kid` (Access rotated its key) forces one refetch at most once a minute, because the `kid` comes from the attacker.
-- Every failure is an `AccessError`, and an unreachable certs endpoint fails closed.
+- Every failure is an `AccessError`, and an unreachable key endpoint fails closed.
 
 ## Development
 
